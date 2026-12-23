@@ -578,12 +578,17 @@ def test_fill_names_caches_and_limits(monkeypatch: pytest.MonkeyPatch) -> None:
     plugin = EffectSubtitleWatchPlus()
     calls: list[str] = []
 
-    def fake(title: str) -> str:
-        """记录调用并返回一个中文名。"""
+    def fake(title: str) -> dict:
+        """记录调用并返回一个中文名与媒体身份。"""
         calls.append(title)
-        return f"中文名{len(calls)}"
+        return {
+            "display": f"中文名{len(calls)}",
+            "media_source": "themoviedb",
+            "media_id": str(len(calls)),
+            "year": 2026,
+        }
 
-    monkeypatch.setattr(plugin, "_recognize_display", fake)
+    monkeypatch.setattr(plugin, "_recognize_media", fake)
     grouped = _group_candidates(
         [_item(14, "站点甲", f"Movie {index} 2026 2160p", 100 + index, labels=[]) for index in range(4)]
     )
@@ -591,6 +596,7 @@ def test_fill_names_caches_and_limits(monkeypatch: pytest.MonkeyPatch) -> None:
     assert plugin._fill_names(state, grouped, limit=2) == 2
     assert len(calls) == 2
     assert len(state["names"]) == 2
+    assert len(state["identities"]) == 2
     assert plugin._fill_names(state, grouped, limit=5) == 2
     assert len(calls) == 4
     assert plugin._fill_names(state, grouped, limit=5) == 0
@@ -601,12 +607,12 @@ def test_fill_names_recognizes_priority_first(monkeypatch: pytest.MonkeyPatch) -
     plugin = EffectSubtitleWatchPlus()
     seen: list[str] = []
 
-    def fake(title: str) -> str:
+    def fake(title: str) -> dict:
         """记录识别顺序。"""
         seen.append(title)
-        return "中文名"
+        return {"display": "中文名", "media_source": "themoviedb", "media_id": "1", "year": 2026}
 
-    monkeypatch.setattr(plugin, "_recognize_display", fake)
+    monkeypatch.setattr(plugin, "_recognize_media", fake)
     grouped = _group_candidates(
         [
             _item(14, "站点甲", "Old Movie 2020 2160p", 100, pubdate="2020-01-01", labels=[]),
@@ -960,10 +966,13 @@ def test_get_api_declares_download_route() -> None:
     """下载接口声明为带 bearer 鉴权的 GET 路由。"""
     plugin = EffectSubtitleWatchPlus()
     apis = plugin.get_api()
-    assert len(apis) == 1
-    assert apis[0]["path"] == "/download"
-    assert apis[0]["auth"] == "bear"
-    assert apis[0]["methods"] == ["GET"]
+    assert len(apis) == 2
+    download = next(api for api in apis if api["path"] == "/download")
+    assert download["auth"] == "bear"
+    assert download["methods"] == ["GET"]
+    delete = next(api for api in apis if api["path"] == "/delete")
+    assert delete["auth"] == "bear"
+    assert delete["methods"] == ["GET"]
 
 
 def test_api_download_rejects_missing_enclosure() -> None:
@@ -1095,3 +1104,173 @@ def test_api_download_reports_failure_when_chain_returns_none(monkeypatch: pytes
     result = plugin.api_download(fp="abc|1")
     assert result["success"] is False
     assert "下载上下文缺少媒体" in result["message"]
+
+
+def _history_row(rid: int, dest: str = "/lib/Movie (2020).mkv", **kwargs):
+    """构造一条整理历史 ORM 记录桩。"""
+    defaults = dict(
+        id=rid,
+        status=True,
+        title="Movie",
+        year="2020",
+        dest=dest,
+        dest_storage="local",
+        dest_fileitem={"path": dest, "storage": "local", "type": "file"},
+        src="/dl/Movie.mkv",
+        src_storage="local",
+        src_fileitem={"path": "/dl/Movie.mkv", "storage": "local", "type": "file"},
+        mode="copy",
+        download_hash="hash1",
+        downloader="qB",
+    )
+    defaults.update(kwargs)
+    return SimpleNamespace(**defaults)
+
+
+def _install_fake_library_stack(
+    monkeypatch: pytest.MonkeyPatch, rows=None, captured: dict | None = None
+) -> dict:
+    """注入整理历史 / 存储 / 下载 / 文件项桩，捕获删除调用。"""
+    import sys as _sys
+    from types import ModuleType
+
+    captured = captured if captured is not None else {}
+    rows = rows if rows is not None else []
+
+    def _mkmod(name: str, attrs: dict):
+        mod = ModuleType(name)
+        for key, value in attrs.items():
+            setattr(mod, key, value)
+        return mod
+
+    for pkg in ("app", "app.db", "app.db.oper", "app.schemas", "app.chain"):
+        if pkg not in _sys.modules:
+            monkeypatch.setitem(_sys.modules, pkg, ModuleType(pkg))
+
+    class _TransferHistoryOper:
+        def __init__(self) -> None:
+            captured.setdefault("deleted", [])
+        def get_by(self, mtype=None, media_source=None, media_id=None, **kwargs):
+            return list(rows)
+        def delete(self, historyid: int) -> None:
+            captured["deleted"].append(historyid)
+
+    class _StorageChain:
+        def delete_media_file(self, fileitem, delete_self=True) -> bool:
+            captured.setdefault("deleted_media", []).append(fileitem)
+            return True
+        def delete_file(self, fileitem) -> bool:
+            captured.setdefault("deleted_files", []).append(fileitem)
+            return True
+
+    class _DownloadChain:
+        def remove_downloading(self, hash_str: str, name=None) -> bool:
+            captured.setdefault("removed", []).append((hash_str, name))
+            return True
+
+    def _FileItem(**kwargs):
+        return SimpleNamespace(**kwargs)
+
+    monkeypatch.setitem(
+        _sys.modules, "app.db.oper.transferhistory",
+        _mkmod("app.db.oper.transferhistory", {"TransferHistoryOper": _TransferHistoryOper}),
+    )
+    monkeypatch.setitem(
+        _sys.modules, "app.chain.storage",
+        _mkmod("app.chain.storage", {"StorageChain": _StorageChain}),
+    )
+    monkeypatch.setitem(
+        _sys.modules, "app.chain.download",
+        _mkmod("app.chain.download", {"DownloadChain": _DownloadChain}),
+    )
+    monkeypatch.setitem(
+        _sys.modules, "app.schemas.file",
+        _mkmod("app.schemas.file", {"FileItem": _FileItem}),
+    )
+    return captured
+
+
+def test_library_versions_lists_movie_records(monkeypatch: pytest.MonkeyPatch) -> None:
+    """电影命中时按媒体身份列出库内已整理的成功版本。"""
+    _install_fake_library_stack(monkeypatch, rows=[_history_row(1)])
+    plugin = EffectSubtitleWatchPlus()
+    entry = {"category": "电影", "media_source": "themoviedb", "media_id": "27205"}
+    versions = plugin._library_versions(entry)
+    assert len(versions) == 1
+    assert versions[0]["id"] == 1
+    assert versions[0]["dest"] == "/lib/Movie (2020).mkv"
+    assert versions[0]["download_hash"] == "hash1"
+
+
+def test_library_versions_skips_tv(monkeypatch: pytest.MonkeyPatch) -> None:
+    """电视剧不参与库内旧版清理。"""
+    _install_fake_library_stack(monkeypatch, rows=[_history_row(1)])
+    plugin = EffectSubtitleWatchPlus()
+    entry = {"category": "电视剧", "media_source": "themoviedb", "media_id": "1"}
+    assert plugin._library_versions(entry) == []
+
+
+def test_library_versions_skips_missing_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """没有媒体来源或原生 ID 时不查询库内记录。"""
+    _install_fake_library_stack(monkeypatch, rows=[_history_row(1)])
+    plugin = EffectSubtitleWatchPlus()
+    entry = {"category": "电影", "media_source": "", "media_id": ""}
+    assert plugin._library_versions(entry) == []
+
+
+def test_library_versions_filters_failed_and_empty_dest(monkeypatch: pytest.MonkeyPatch) -> None:
+    """只保留成功且带目标路径的整理记录。"""
+    rows = [
+        _history_row(1, "/lib/ok.mkv"),
+        _history_row(2, "/lib/fail.mkv", status=False),
+        _history_row(3, ""),
+    ]
+    _install_fake_library_stack(monkeypatch, rows=rows)
+    plugin = EffectSubtitleWatchPlus()
+    entry = {"category": "电影", "media_source": "themoviedb", "media_id": "27205"}
+    assert [v["id"] for v in plugin._library_versions(entry)] == [1]
+
+
+def test_api_delete_two_click_flow(monkeypatch: pytest.MonkeyPatch) -> None:
+    """首次点击列清单并锁定，二次点击才真正删除并清空锁定。"""
+    captured = _install_fake_library_stack(monkeypatch, rows=[_history_row(1)])
+    plugin = EffectSubtitleWatchPlus()
+    plugin._state = {
+        "recent": [{
+            "fp": "abc|1",
+            "title": "Movie",
+            "category": "电影",
+            "media_source": "themoviedb",
+            "media_id": "27205",
+        }]
+    }
+    first = plugin.api_delete(fp="abc|1")
+    assert first["success"] is True
+    assert first.get("armed") is True
+    assert "将删除" in first["message"]
+    assert "abc|1" in plugin._delete_armed
+    assert captured.get("deleted", []) == []
+
+    second = plugin.api_delete(fp="abc|1", confirm="confirm")
+    assert second["success"] is True
+    assert captured["deleted"] == [1]
+    assert captured["deleted_media"]
+    assert captured["removed"] == [("hash1", "qB")]
+    assert "abc|1" not in plugin._delete_armed
+
+
+def test_api_delete_no_records(monkeypatch: pytest.MonkeyPatch) -> None:
+    """库内没有旧版本时直接拒绝删除。"""
+    _install_fake_library_stack(monkeypatch, rows=[])
+    plugin = EffectSubtitleWatchPlus()
+    plugin._state = {
+        "recent": [{
+            "fp": "abc|1",
+            "category": "电影",
+            "media_source": "themoviedb",
+            "media_id": "1",
+        }]
+    }
+    result = plugin.api_delete(fp="abc|1")
+    assert result["success"] is False
+    assert "旧版本" in result["message"]

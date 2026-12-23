@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
@@ -84,6 +85,8 @@ MAX_WORKERS = 4
 MAX_RECOGNIZE_PER_ROUND = 20
 #: 调度心跳间隔（分钟）：心跳只判断“是否到期”，宿主重载不会重置检查周期
 TICK_MINUTES = 5
+#: 删除旧版的两击确认窗口（秒）：第一击列出清单并锁定，第二击才真正删除
+DELETE_CONFIRM_SECONDS = 30
 
 #: 尾部组名误判黑名单（编码、音频、分辨率等）
 _TEAM_BLOCKLIST = {
@@ -782,10 +785,13 @@ def _prune_seen(
 
 
 def _build_recent(
-    grouped: Dict[str, Dict[str, Any]], names: Optional[Dict[str, Any]] = None
+    grouped: Dict[str, Dict[str, Any]],
+    names: Optional[Dict[str, Any]] = None,
+    identities: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """生成详情页与状态用的最近命中列表，优先显示识别后的中文名。"""
     names = names or {}
+    identities = identities or {}
     entries = sorted(
         grouped.values(),
         key=lambda item: (str(item.get("pubdate") or ""), str(item.get("title") or "")),
@@ -795,6 +801,7 @@ def _build_recent(
     for entry in entries:
         raw_title = str(entry.get("title") or "")
         display = str(names.get(entry.get("fp")) or raw_title)
+        ident = identities.get(entry.get("fp")) or {}
         recent.append(
             {
                 "fp": entry.get("fp") or "",
@@ -819,6 +826,9 @@ def _build_recent(
                 "category": entry.get("category") or "",
                 "download_site": entry.get("download_site") or 0,
                 "download_site_name": entry.get("download_site_name") or "",
+                "media_source": str(ident.get("media_source") or ""),
+                "media_id": str(ident.get("media_id") or ""),
+                "year": ident.get("year"),
             }
         )
     return recent
@@ -964,6 +974,8 @@ class EffectSubtitleWatchPlus(_PluginBase):
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._next_check_at: Optional[datetime] = None
+        # 删除旧版的两击确认：fp -> 武装时间戳（epoch 秒），30 秒内第二次点击生效
+        self._delete_armed: Dict[str, float] = {}
 
     def init_plugin(self, config: dict = None) -> None:
         """读取配置、恢复去重状态，并按需安排一次立即检查。"""
@@ -1073,7 +1085,7 @@ class EffectSubtitleWatchPlus(_PluginBase):
         return []
 
     def get_api(self) -> List[Dict[str, Any]]:
-        """返回插件 API 列表：提供按指纹一键提交下载的接口。"""
+        """返回插件 API 列表：提供按指纹一键提交下载与删除库内旧版的接口。"""
         return [
             {
                 "path": "/download",
@@ -1082,6 +1094,14 @@ class EffectSubtitleWatchPlus(_PluginBase):
                 "auth": "bear",
                 "summary": "提交下载",
                 "description": "按资源指纹把对应种子提交到下载器（走 MoviePilot 下载链）。",
+            },
+            {
+                "path": "/delete",
+                "endpoint": self.api_delete,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "删除库内旧版",
+                "description": "删除该电影已整理的旧版本（整理记录 + 媒体库文件 + 源文件 + 下载任务），需二次确认。",
             },
         ]
 
@@ -1178,6 +1198,202 @@ class EffectSubtitleWatchPlus(_PluginBase):
         if re.search(r"(S\d{1,2}|第[一二三四五六七八九十\d]+季|E\d{1,3}|第[一二三四五六七八九十\d]+集)", title, re.I):
             return "电视剧"
         return "电影"
+
+    @staticmethod
+    def _entry_is_movie(entry: Dict[str, Any]) -> bool:
+        """判断该资源是否按电影处理（仅电影才做“库内旧版”清理）。"""
+        category = str(entry.get("category") or "").strip()
+        if category == "电影":
+            return True
+        if category == "电视剧":
+            return False
+        return EffectSubtitleWatchPlus._guess_media_type(entry) == "电影"
+
+    @staticmethod
+    def _make_fileitem(
+        storage: Optional[str], path: Optional[str], raw: Optional[Any] = None
+    ) -> Optional[Any]:
+        """从整理记录的存储与路径重建文件项，优先复用原始文件项 JSON。"""
+        if not storage and not path and not raw:
+            return None
+        try:
+            from app.schemas.file import FileItem
+        except Exception:  # pragma: no cover - 宿主接口差异
+            return None
+        data = dict(raw) if isinstance(raw, dict) else {}
+        if data.get("path") or data.get("storage"):
+            data.setdefault("storage", storage or "local")
+            data.setdefault("path", path)
+        else:
+            data = {"storage": storage or "local", "path": path or "", "type": "file"}
+        try:
+            return FileItem(**data)
+        except Exception:  # noqa: BLE001 - 原始文件项字段不符时退回最小构造
+            try:
+                return FileItem(storage=storage or "local", path=path or "", type="file")
+            except Exception:  # noqa: BLE001
+                return None
+
+    def _library_versions(self, entry: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """查询该电影在库内已成功整理过的旧版本，用于展示与删除。"""
+        if not self._entry_is_movie(entry):
+            return []
+        media_source = str(entry.get("media_source") or "").strip()
+        media_id = str(entry.get("media_id") or "").strip()
+        if not media_source or not media_id:
+            return []
+        try:
+            from app.db.oper.transferhistory import TransferHistoryOper
+
+            rows = TransferHistoryOper().get_by(
+                mtype="电影",
+                media_source=media_source,
+                media_id=media_id,
+                match_all_versions=True,
+            )
+        except Exception as err:  # noqa: BLE001 - 查询失败按无记录处理
+            logger.warning("【特效字幕监控Plus】查询库内整理记录失败：%s", err)
+            return []
+        result: List[Dict[str, Any]] = []
+        seen: set = set()
+        for row in rows or []:
+            if not bool(getattr(row, "status", True)):
+                continue
+            dest = str(getattr(row, "dest", "") or "").strip()
+            if not dest:
+                continue
+            key = (str(getattr(row, "dest_storage", "") or ""), dest)
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(
+                {
+                    "id": getattr(row, "id", None),
+                    "title": str(getattr(row, "title", "") or ""),
+                    "year": getattr(row, "year", None),
+                    "dest": dest,
+                    "dest_storage": str(getattr(row, "dest_storage", "") or "local"),
+                    "dest_fileitem": getattr(row, "dest_fileitem", None),
+                    "src": str(getattr(row, "src", "") or ""),
+                    "src_storage": str(getattr(row, "src_storage", "") or "local"),
+                    "src_fileitem": getattr(row, "src_fileitem", None),
+                    "mode": str(getattr(row, "mode", "") or ""),
+                    "download_hash": str(getattr(row, "download_hash", "") or ""),
+                    "downloader": str(getattr(row, "downloader", "") or ""),
+                }
+            )
+        return result
+
+    def api_delete(self, fp: str = "", confirm: str = "") -> Dict[str, Any]:
+        """API：两击确认后删除该电影已整理的旧版本。"""
+        fp = str(fp or "").strip()
+        if not fp:
+            return {"success": False, "message": "缺少资源指纹", "data": None}
+        entry = self._find_recent(fp)
+        if not entry:
+            return {"success": False, "message": "未找到该资源", "data": None}
+        records = self._library_versions(entry)
+        if not records:
+            return {"success": False, "message": "未在库内找到已整理的旧版本", "data": None}
+        now = time.time()
+        armed_at = self._delete_armed.get(fp)
+        if (
+            str(confirm or "").strip() == "confirm"
+            and armed_at is not None
+            and now - armed_at <= DELETE_CONFIRM_SECONDS
+        ):
+            # 第二击：真正删除
+            self._delete_armed.pop(fp, None)
+            results = [self._delete_record(record) for record in records]
+            ok = sum(1 for result in results if not result.get("errors"))
+            if ok == len(results):
+                return {"success": True, "message": f"已删除 {ok} 个旧版本", "data": results}
+            return {
+                "success": ok > 0,
+                "message": f"删除完成：{ok}/{len(results)} 个版本成功",
+                "data": results,
+            }
+        # 第一击：武装令牌并返回将删除的清单
+        self._delete_armed[fp] = now
+        lines = [
+            f"{index}. {record.get('title') or '未知'}（{record.get('year') or '未知'}）→ {record.get('dest')}"
+            for index, record in enumerate(records, 1)
+        ]
+        message = (
+            f"将删除以下 {len(records)} 个库内旧版本，"
+            f"{DELETE_CONFIRM_SECONDS} 秒内再次点击「删旧版」确认：\n" + "\n".join(lines)
+        )
+        return {"success": True, "armed": True, "message": message, "data": records}
+
+    def _delete_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        """删除单个整理记录关联的媒体库文件、源文件、下载任务与记录本身。"""
+        errors: List[str] = []
+        ok: List[str] = []
+        record_id = record.get("id")
+        dest = str(record.get("dest") or "")
+        dest_storage = str(record.get("dest_storage") or "local")
+        src = str(record.get("src") or "")
+        src_storage = str(record.get("src_storage") or "local")
+        download_hash = str(record.get("download_hash") or "")
+        downloader = str(record.get("downloader") or "") or None
+
+        # 1. 删除媒体库文件（含向上清理空目录）
+        if dest:
+            fileitem = self._make_fileitem(dest_storage, dest, record.get("dest_fileitem"))
+            if fileitem is None:
+                errors.append("媒体库文件无法定位")
+            else:
+                try:
+                    from app.chain.storage import StorageChain
+
+                    if StorageChain().delete_media_file(fileitem, delete_self=True):
+                        ok.append("媒体库文件")
+                    else:
+                        errors.append("媒体库文件删除失败")
+                except Exception as err:  # noqa: BLE001
+                    errors.append(f"媒体库文件删除失败：{err}")
+
+        # 2. 删除下载任务（含下载器端数据）
+        if download_hash:
+            try:
+                from app.chain.download import DownloadChain
+
+                if DownloadChain().remove_downloading(download_hash, name=downloader):
+                    ok.append("下载任务")
+                else:
+                    errors.append("下载任务删除失败")
+            except Exception as err:  # noqa: BLE001
+                errors.append(f"下载任务删除失败：{err}")
+
+        # 3. 删除源文件（copy/link 模式下源仍在磁盘）
+        if src and src != dest:
+            fileitem = self._make_fileitem(src_storage, src, record.get("src_fileitem"))
+            if fileitem is not None:
+                try:
+                    from app.chain.storage import StorageChain
+
+                    StorageChain().delete_file(fileitem)
+                    ok.append("源文件")
+                except Exception as err:  # noqa: BLE001
+                    errors.append(f"源文件删除失败：{err}")
+
+        # 4. 删除整理记录
+        if record_id:
+            try:
+                from app.db.oper.transferhistory import TransferHistoryOper
+
+                TransferHistoryOper().delete(int(record_id))
+                ok.append("整理记录")
+            except Exception as err:  # noqa: BLE001
+                errors.append(f"整理记录删除失败：{err}")
+
+        return {
+            "id": record_id,
+            "title": record.get("title"),
+            "dest": dest,
+            "ok": ok,
+            "errors": errors,
+        }
 
     def get_module(self) -> Dict[str, Any]:
         """注册发送前清理本插件通知详情链接的通知模块扩展。"""
@@ -1464,6 +1680,66 @@ class EffectSubtitleWatchPlus(_PluginBase):
                     spec = " · ".join(part for part in (spec, f"原名：{item.get('raw')}") if part)
                 title_text = str(item.get("title") or "")
                 seed_text = str(item.get("seed_text") or "")
+                library = self._library_versions(item)
+                library_cell: List[dict] = []
+                if library:
+                    for version in library:
+                        label = str(version.get("title") or "未知")
+                        year = version.get("year")
+                        label = f"{label}（{year}）" if year else label
+                        library_cell.append(
+                            {
+                                "component": "p",
+                                "props": {"class": "mb-0 text-caption text-truncate", "style": "max-width: 320px;"},
+                                "text": f"{label} · {version.get('dest')}",
+                            }
+                        )
+                else:
+                    library_cell.append(
+                        {"component": "p", "props": {"class": "mb-0 text-caption"}, "text": "—"}
+                    )
+                action_buttons: List[dict] = [
+                    {
+                        "component": "VBtn",
+                        "props": {
+                            "color": "primary",
+                            "variant": "text",
+                            "size": "x-small",
+                            "prependIcon": "mdi-download",
+                            "title": "提交到下载器（走 MoviePilot 下载链）",
+                        },
+                        "text": "下载",
+                        "events": {
+                            "click": {
+                                "api": "plugin/EffectSubtitleWatchPlus/download",
+                                "method": "get",
+                                "params": {"fp": str(item.get("fp") or "")},
+                            }
+                        },
+                    }
+                ]
+                if library:
+                    action_buttons.append(
+                        {
+                            "component": "VBtn",
+                            "props": {
+                                "color": "error",
+                                "variant": "text",
+                                "size": "x-small",
+                                "prependIcon": "mdi-delete",
+                                "class": "ml-1",
+                                "title": "删除库内旧版（首次点击列出清单，30 秒内再次点击确认删除）",
+                            },
+                            "text": "删旧版",
+                            "events": {
+                                "click": {
+                                    "api": "plugin/EffectSubtitleWatchPlus/delete",
+                                    "method": "get",
+                                    "params": {"fp": str(item.get("fp") or ""), "confirm": "confirm"},
+                                }
+                            },
+                        }
+                    )
                 rows.append(
                     {
                         "component": "tr",
@@ -1501,27 +1777,12 @@ class EffectSubtitleWatchPlus(_PluginBase):
                             },
                             {
                                 "component": "td",
+                                "content": library_cell,
+                            },
+                            {
+                                "component": "td",
                                 "props": {"class": "text-right", "style": "white-space: nowrap;"},
-                                "content": [
-                                    {
-                                        "component": "VBtn",
-                                        "props": {
-                                            "color": "primary",
-                                            "variant": "text",
-                                            "size": "x-small",
-                                            "prependIcon": "mdi-download",
-                                            "title": "提交到下载器（走 MoviePilot 下载链）",
-                                        },
-                                        "text": "下载",
-                                        "events": {
-                                            "click": {
-                                                "api": "plugin/EffectSubtitleWatchPlus/download",
-                                                "method": "get",
-                                                "params": {"fp": str(item.get("fp") or "")},
-                                            }
-                                        },
-                                    },
-                                ],
+                                "content": action_buttons,
                             },
                         ],
                     }
@@ -1542,6 +1803,7 @@ class EffectSubtitleWatchPlus(_PluginBase):
                                         {"component": "th", "props": {"class": "text-left"}, "text": "大小"},
                                         {"component": "th", "props": {"class": "text-left"}, "text": "做种"},
                                         {"component": "th", "props": {"class": "text-left"}, "text": "站点"},
+                                        {"component": "th", "props": {"class": "text-left"}, "text": "库内旧版"},
                                         {"component": "th", "props": {"class": "text-right"}, "text": "操作"},
                                     ],
                                 }
@@ -1649,7 +1911,7 @@ class EffectSubtitleWatchPlus(_PluginBase):
                 self._apply_baseline(state, grouped, started)
                 state["last_summary"] = self._summary(trigger, site_stats, len(grouped), 0)
                 state["last_run"] = started.isoformat(timespec="seconds")
-                state["recent"] = _build_recent(grouped, state.get("names"))
+                state["recent"] = _build_recent(grouped, state.get("names"), state.get("identities"))
                 self._prune_names(state)
                 self._save_state(state)
                 self._notify_baseline(len(grouped))
@@ -1663,7 +1925,7 @@ class EffectSubtitleWatchPlus(_PluginBase):
         self._record(state, grouped, new_items, new_site_items)
         state["last_summary"] = self._summary(trigger, site_stats, len(grouped), len(new_items))
         state["last_run"] = started.isoformat(timespec="seconds")
-        state["recent"] = _build_recent(grouped, state.get("names"))
+        state["recent"] = _build_recent(grouped, state.get("names"), state.get("identities"))
         state["items"] = _prune_seen(state.get("items") or {})
         self._prune_names(state)
         self._save_state(state)
@@ -1820,33 +2082,54 @@ class EffectSubtitleWatchPlus(_PluginBase):
 
     # ==================== 名称识别 ====================
 
-    def _recognize_display(self, title: str) -> str:
-        """用宿主识别链把种子标题换成中文名；失败或仍是原名时返回空串。"""
+    def _recognize_media(self, title: str) -> Optional[Dict[str, Any]]:
+        """用宿主识别链把种子标题识别成媒体身份，返回展示名、来源与原生 ID。"""
         if MetaInfo is None or not title:
-            return ""
+            return None
         try:
             meta = MetaInfo(title=title)
         except Exception:  # noqa: BLE001 - 解析失败按未识别处理
-            return ""
+            return None
         raw_name = str(getattr(meta, "name", "") or "").strip()
         if not raw_name:
-            return ""
+            return None
         try:
             media = self.chain.recognize_media(meta=meta)
         except Exception as err:  # noqa: BLE001 - 识别失败退回原标题
             logger.warning("【特效字幕监控Plus】识别失败（%s）：%s", _short(title, 40), err)
-            return ""
+            return None
         if not media:
-            return ""
+            return None
         cn_name = str(getattr(media, "title", "") or "").strip()
         meta_cn = str(getattr(meta, "cn_name", "") or "").strip()
         if meta_cn and (not cn_name or cn_name.casefold() == raw_name.casefold()):
             cn_name = meta_cn
-        if not cn_name or cn_name.casefold() == raw_name.casefold():
-            return ""
-        return _compose_display(
-            cn_name, getattr(media, "year", None), _season_episode_text(meta), title
-        )
+        media_source = ""
+        media_id = ""
+        try:
+            source = getattr(media, "media_source", None)
+            if source is not None:
+                media_source = str(getattr(source, "value", source) or "")
+            identifier = getattr(media, "media_id", None)
+            if identifier not in (None, ""):
+                media_id = str(identifier)
+        except Exception:  # noqa: BLE001 - 身份缺失按空处理
+            pass
+        year = getattr(media, "year", None)
+        display = ""
+        if cn_name and cn_name.casefold() != raw_name.casefold():
+            display = _compose_display(cn_name, year, _season_episode_text(meta), title)
+        return {
+            "display": display,
+            "media_source": media_source,
+            "media_id": media_id,
+            "year": year,
+        }
+
+    def _recognize_display(self, title: str) -> str:
+        """用宿主识别链把种子标题换成中文名；失败或仍是原名时返回空串。"""
+        info = self._recognize_media(title)
+        return str(info.get("display") or "") if info else ""
 
     def _fill_names(
         self,
@@ -1855,11 +2138,15 @@ class EffectSubtitleWatchPlus(_PluginBase):
         priority_fps: Optional[List[Any]] = None,
         limit: int = MAX_RECOGNIZE_PER_ROUND,
     ) -> int:
-        """为待展示资源补齐中文名，命中缓存的不再请求识别，返回本次新增条数。"""
+        """为待展示资源补齐中文名与媒体身份，命中缓存的不再请求，返回本次新增条数。"""
         names = state.get("names")
         if not isinstance(names, dict):
             names = {}
             state["names"] = names
+        identities = state.get("identities")
+        if not isinstance(identities, dict):
+            identities = {}
+            state["identities"] = identities
         pending = [
             entry for entry in grouped.values() if entry.get("fp") and entry["fp"] not in names
         ]
@@ -1874,10 +2161,19 @@ class EffectSubtitleWatchPlus(_PluginBase):
         )
         added = 0
         for entry in pending[: max(0, int(limit))]:
-            display = self._recognize_display(str(entry.get("title") or ""))
-            if display:
-                names[entry["fp"]] = display
-                added += 1
+            info = self._recognize_media(str(entry.get("title") or ""))
+            if not info:
+                continue
+            display = str(info.get("display") or "")
+            if not display:
+                continue
+            names[entry["fp"]] = display
+            identities[entry["fp"]] = {
+                "media_source": str(info.get("media_source") or ""),
+                "media_id": str(info.get("media_id") or ""),
+                "year": info.get("year"),
+            }
+            added += 1
         if added:
             logger.info("【特效字幕监控Plus】本轮识别资源名 %d 条，新增中文名 %d 条", len(pending), added)
         return added
@@ -1893,11 +2189,14 @@ class EffectSubtitleWatchPlus(_PluginBase):
 
     @staticmethod
     def _prune_names(state: Dict[str, Any]) -> None:
-        """丢弃已不在去重表里的中文名缓存，避免状态无限增长。"""
+        """丢弃已不在去重表里的中文名与媒体身份缓存，避免状态无限增长。"""
         items = state.get("items") or {}
         names = state.get("names")
         if isinstance(names, dict):
             state["names"] = {key: value for key, value in names.items() if key in items}
+        identities = state.get("identities")
+        if isinstance(identities, dict):
+            state["identities"] = {key: value for key, value in identities.items() if key in items}
 
     # ==================== 状态与通知 ====================
 
@@ -1913,6 +2212,10 @@ class EffectSubtitleWatchPlus(_PluginBase):
             data["items"] = {}
         if not isinstance(data.get("recent"), list):
             data["recent"] = []
+        if not isinstance(data.get("names"), dict):
+            data["names"] = {}
+        if not isinstance(data.get("identities"), dict):
+            data["identities"] = {}
         data.setdefault("baseline_done", False)
         return data
 
