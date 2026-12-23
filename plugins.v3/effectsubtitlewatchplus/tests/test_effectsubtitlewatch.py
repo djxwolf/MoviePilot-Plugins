@@ -982,3 +982,116 @@ def test_api_download_not_found() -> None:
     result = plugin.api_download(fp="missing")
     assert result["success"] is False
     assert result["message"] == "未找到该资源"
+
+
+def _install_fake_download_chain(monkeypatch: pytest.MonkeyPatch) -> dict:
+    """注入假的下载/媒体链模块，捕获传给 download_single 的上下文。"""
+    import sys as _sys
+    from types import ModuleType
+
+    captured: dict = {}
+
+    class _DownloadChain:
+        def download_single(self, context, username=None, return_detail=False, **kwargs):
+            captured["context"] = context
+            captured["username"] = username
+            captured["return_detail"] = return_detail
+            result = captured.get("result")
+            if result is not None:
+                return result
+            return ("hash123", None) if return_detail else "hash123"
+
+    class _MediaChain:
+        def recognize_by_meta(self, meta, mtype=None, **kwargs):
+            return SimpleNamespace(type=mtype, title="Resident Evil", tmdb_id=123)
+
+    def _MetaInfo(title=None, subtitle=None, mtype=None, **kwargs):
+        return SimpleNamespace(title=title, type=mtype)
+
+    def _mkmod(name: str, attrs: dict):
+        mod = ModuleType(name)
+        for key, value in attrs.items():
+            setattr(mod, key, value)
+        return mod
+
+    for pkg in ("app.chain", "app.domain"):
+        monkeypatch.setitem(_sys.modules, pkg, ModuleType(pkg))
+    monkeypatch.setitem(
+        _sys.modules, "app.chain.download",
+        _mkmod("app.chain.download", {"DownloadChain": _DownloadChain}),
+    )
+    monkeypatch.setitem(
+        _sys.modules, "app.chain.media",
+        _mkmod("app.chain.media", {"MediaChain": _MediaChain}),
+    )
+    monkeypatch.setitem(
+        _sys.modules, "app.domain.context",
+        _mkmod("app.domain.context", {
+            "Context": lambda **kw: SimpleNamespace(**kw),
+            "MediaInfo": lambda **kw: SimpleNamespace(**kw),
+            "TorrentInfo": lambda **kw: SimpleNamespace(**kw),
+        }),
+    )
+    monkeypatch.setitem(
+        _sys.modules, "app.domain.metainfo",
+        _mkmod("app.domain.metainfo", {"MetaInfo": _MetaInfo}),
+    )
+    return captured
+
+
+def test_api_download_builds_context_with_meta_info(monkeypatch: pytest.MonkeyPatch) -> None:
+    """下载时必须带上 meta_info，且返回下载器确认的 hash。"""
+    captured = _install_fake_download_chain(monkeypatch)
+    plugin = EffectSubtitleWatchPlus()
+    plugin._state = {
+        "recent": [{
+            "fp": "abc|1",
+            "raw_title": "Resident Evil 2026 1080p",
+            "title": "生化危机",
+            "enclosure": "https://site/download.php?id=1",
+            "site_cookie": "cookie=1",
+            "site_ua": "ua",
+            "site_proxy": False,
+            "category": "电影",
+            "download_site": 1,
+            "download_site_name": "站点",
+            "size_bytes": 100,
+            "seeders": 5,
+            "link": "https://site/details.php?id=1",
+        }]
+    }
+    result = plugin.api_download(fp="abc|1")
+    assert result["success"] is True
+    assert result["data"]["hash"] == "hash123"
+    context = captured["context"]
+    assert context.meta_info is not None
+    assert context.media_info is not None
+    assert context.torrent_info.enclosure == "https://site/download.php?id=1"
+    assert captured["return_detail"] is True
+
+
+def test_api_download_reports_failure_when_chain_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    """下载链未确认（返回空）时不得伪装成功，必须返回失败与原因。"""
+    captured = _install_fake_download_chain(monkeypatch)
+    captured["result"] = (None, "下载上下文缺少媒体、元数据或种子信息")
+    plugin = EffectSubtitleWatchPlus()
+    plugin._state = {
+        "recent": [{
+            "fp": "abc|1",
+            "raw_title": "Resident Evil 2026 1080p",
+            "title": "生化危机",
+            "enclosure": "https://site/download.php?id=1",
+            "site_cookie": "cookie=1",
+            "site_ua": "ua",
+            "site_proxy": False,
+            "category": "电影",
+            "download_site": 1,
+            "download_site_name": "站点",
+            "size_bytes": 100,
+            "seeders": 5,
+            "link": "https://site/details.php?id=1",
+        }]
+    }
+    result = plugin.api_download(fp="abc|1")
+    assert result["success"] is False
+    assert "下载上下文缺少媒体" in result["message"]

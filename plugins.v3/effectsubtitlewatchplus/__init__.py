@@ -1098,35 +1098,70 @@ class EffectSubtitleWatchPlus(_PluginBase):
             return {"success": False, "message": "该资源缺少种子下载链接", "data": None}
         try:
             from app.chain.download import DownloadChain
-            from app.schemas.context import Context, MediaInfo, TorrentInfo
+            from app.chain.media import MediaChain
+            from app.domain.context import Context, MediaInfo, TorrentInfo
+            from app.domain.metainfo import MetaInfo
+            from app.schemas.types import MediaType
         except Exception as err:  # noqa: BLE001 - 宿主接口差异
             logger.error("【特效字幕监控Plus】导入下载链失败：%s", err)
             return {"success": False, "message": f"下载链不可用：{err}", "data": None}
+        # 媒体类型统一为宿主枚举，供识别与下载链使用
         category = str(entry.get("category") or "").strip()
-        media_type = category if category in ("电影", "电视剧") else self._guess_media_type(entry)
+        if category == "电视剧":
+            mtype = MediaType.TV
+        elif category == "电影":
+            mtype = MediaType.MOVIE
+        else:
+            mtype = MediaType.TV if self._guess_media_type(entry) == "电视剧" else MediaType.MOVIE
+        raw_title = str(entry.get("raw_title") or entry.get("title") or "").strip()
         torrent = TorrentInfo(
             site=int(entry.get("download_site") or 0) or None,
             site_name=str(entry.get("download_site_name") or "") or None,
             site_cookie=str(entry.get("site_cookie") or "") or None,
             site_ua=str(entry.get("site_ua") or "") or None,
             site_proxy=bool(entry.get("site_proxy")),
-            title=str(entry.get("raw_title") or entry.get("title") or ""),
+            title=raw_title,
             enclosure=enclosure,
             page_url=str(entry.get("link") or "") or None,
-            category=media_type or None,
+            category=category or None,
             size=float(entry.get("size_bytes") or 0),
             seeders=int(entry.get("seeders") or 0),
         )
-        context = Context(
-            torrent_info=torrent,
-            media_info=MediaInfo(type=media_type, title=str(entry.get("title") or "")),
-        )
+        # 下载链要求上下文中必须带有 meta_info（标题解析结果），否则静默返回 None
         try:
-            result = DownloadChain().download_single(context, username="特效字幕监控Plus")
+            meta = MetaInfo(title=raw_title, mtype=mtype)
+        except Exception as err:  # noqa: BLE001 - 解析失败退回仅标题
+            logger.warning("【特效字幕监控Plus】解析种子名失败：%s", err)
+            meta = None
+        if meta is None:
+            return {"success": False, "message": "无法解析该资源的种子名", "data": None}
+        # 识别媒体身份（TMDB 等），识别失败时退回仅标题的 MediaInfo，仍尝试提交
+        try:
+            media = MediaChain().recognize_by_meta(meta, mtype=mtype)
+        except Exception as err:  # noqa: BLE001 - 识别失败不影响提交
+            logger.warning("【特效字幕监控Plus】识别媒体失败：%s", err)
+            media = None
+        if media is None:
+            media = MediaInfo(type=mtype, title=str(entry.get("title") or raw_title))
+        context = Context(meta_info=meta, media_info=media, torrent_info=torrent)
+        try:
+            result = DownloadChain().download_single(
+                context, username="特效字幕监控Plus", return_detail=True
+            )
         except Exception as err:  # noqa: BLE001 - 下载失败不影响插件运行
             logger.error("【特效字幕监控Plus】提交下载失败：%s", err)
             return {"success": False, "message": f"下载提交失败：{err}", "data": None}
-        return {"success": True, "message": "已提交下载", "data": {"hash": result}}
+        download_hash = None
+        error_msg = None
+        if isinstance(result, tuple):
+            download_hash, error_msg = result
+        else:
+            download_hash = result
+        if not download_hash:
+            reason = error_msg or "下载器未接受该资源"
+            logger.warning("【特效字幕监控Plus】下载提交未成功：%s", reason)
+            return {"success": False, "message": f"下载提交失败：{reason}", "data": None}
+        return {"success": True, "message": "已提交下载", "data": {"hash": download_hash}}
 
     def _find_recent(self, fp: str) -> Optional[Dict[str, Any]]:
         """在最近命中列表里按指纹查找条目。"""

@@ -3,13 +3,14 @@
     "name": "特效字幕监控 Plus",
     "description": "在特效字幕监控基础上增强：通知里每条资源附带站点详情链接，详情页用表格展示最近命中，并可一键提交下载（走 MoviePilot 下载链）。保留原插件全部配置项。",
     "labels": "站点,通知,字幕,下载",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "release": true,
     "icon": "effectsubtitlewatchplus.png",
     "author": "djxwolf",
     "system_version": ">=3.3.6",
     "level": 1,
     "history": {
+      "v1.0.1": "修复一键下载：按宿主 v3.3.x 下载链契约重建上下文（补 meta_info 与媒体识别，改用 app.domain.context / MediaType 枚举），下载器未确认时返回明确失败而非假成功。",
       "v1.0.0": "基于 zkmydgth 的「特效字幕监控」增强：① 通知每条资源附带站点详情链接（NotificationContent.links）；② 详情页「最近命中」改为表格展示（VTable）；③ 每行「下载」按钮走 MoviePilot 下载链（DownloadChain.download_single）一键提交下载，需主动点击、不自动下载；④ 保留原插件全部配置项与去重/识别/通知逻辑。"
     },
     "v3": true
