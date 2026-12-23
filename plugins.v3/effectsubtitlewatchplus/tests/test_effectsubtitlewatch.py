@@ -1123,6 +1123,32 @@ def test_api_download_reports_failure_when_chain_returns_none(monkeypatch: pytes
     assert "下载上下文缺少媒体" in result["message"]
 
 
+def test_api_download_marks_downloading(monkeypatch: pytest.MonkeyPatch) -> None:
+    """下载成功后在状态里记录“下载中”标记，供详情页表格展示。"""
+    _install_fake_download_chain(monkeypatch)
+    plugin = EffectSubtitleWatchPlus()
+    plugin._state = {
+        "recent": [{
+            "fp": "abc|1",
+            "raw_title": "Resident Evil 2026 1080p",
+            "title": "生化危机",
+            "enclosure": "https://site/download.php?id=1",
+            "site_cookie": "cookie=1",
+            "site_ua": "ua",
+            "site_proxy": False,
+            "category": "电影",
+            "download_site": 1,
+            "download_site_name": "站点",
+            "size_bytes": 100,
+            "seeders": 5,
+            "link": "https://site/details.php?id=1",
+        }]
+    }
+    result = plugin.api_download(fp="abc|1")
+    assert result["success"] is True
+    assert plugin._state["downloading"]["abc|1"]["hash"] == "hash123"
+
+
 def _history_row(rid: int, dest: str = "/lib/Movie (2020).mkv", **kwargs):
     """构造一条整理历史 ORM 记录桩。"""
     defaults = dict(
@@ -1265,6 +1291,10 @@ def test_api_delete_two_click_flow(monkeypatch: pytest.MonkeyPatch) -> None:
     assert first["success"] is True
     assert first.get("armed") is True
     assert "将删除" in first["message"]
+    # 首次点击只回传展示字段，不得把 fileitem 原始 JSON 塞进响应
+    assert first["data"] and first["data"][0]["dest"] == "/lib/Movie (2020).mkv"
+    assert "dest_fileitem" not in first["data"][0]
+    assert "src_fileitem" not in first["data"][0]
     assert "abc|1" in plugin._delete_armed
     assert captured.get("deleted", []) == []
 

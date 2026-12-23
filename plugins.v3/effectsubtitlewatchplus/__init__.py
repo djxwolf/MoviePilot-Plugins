@@ -1181,6 +1181,14 @@ class EffectSubtitleWatchPlus(_PluginBase):
             reason = error_msg or "下载器未接受该资源"
             logger.warning("【特效字幕监控Plus】下载提交未成功：%s", reason)
             return {"success": False, "message": f"下载提交失败：{reason}", "data": None}
+        # 记录“下载中”标记，供详情页表格展示
+        state = self._state or self._load_state()
+        downloading = state.setdefault("downloading", {})
+        downloading[fp] = {
+            "hash": str(download_hash),
+            "at": datetime.now().isoformat(timespec="seconds"),
+        }
+        self._save_state(state)
         return {"success": True, "message": "已提交下载", "data": {"hash": download_hash}}
 
     def _find_recent(self, fp: str) -> Optional[Dict[str, Any]]:
@@ -1313,7 +1321,9 @@ class EffectSubtitleWatchPlus(_PluginBase):
                 "message": f"删除完成：{ok}/{len(results)} 个版本成功",
                 "data": results,
             }
-        # 第一击：武装令牌并返回将删除的清单
+        # 第一击：武装令牌并返回将删除的清单。
+        # 只回传展示字段，避免把 dest_fileitem/src_fileitem 原始 JSON 塞进响应，
+        # 否则响应体积过大或字段不可序列化会导致前端报“服务器返回了无效响应”。
         self._delete_armed[fp] = now
         lines = [
             f"{index}. {record.get('title') or '未知'}（{record.get('year') or '未知'}）→ {record.get('dest')}"
@@ -1323,7 +1333,17 @@ class EffectSubtitleWatchPlus(_PluginBase):
             f"将删除以下 {len(records)} 个库内旧版本，"
             f"{DELETE_CONFIRM_SECONDS} 秒内再次点击「删旧版」确认：\n" + "\n".join(lines)
         )
-        return {"success": True, "armed": True, "message": message, "data": records}
+        summary = [
+            {
+                "id": record.get("id"),
+                "title": record.get("title"),
+                "year": record.get("year"),
+                "dest": record.get("dest"),
+                "mode": record.get("mode"),
+            }
+            for record in records
+        ]
+        return {"success": True, "armed": True, "message": message, "data": summary}
 
     def _delete_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
         """删除单个整理记录关联的媒体库文件、源文件、下载任务与记录本身。"""
@@ -1671,6 +1691,7 @@ class EffectSubtitleWatchPlus(_PluginBase):
             )
         recent = state.get("recent") or []
         if recent:
+            downloading = state.get("downloading") or {}
             rows = []
             for item in recent[:10]:
                 spec = str(item.get("spec") or "")
@@ -1698,7 +1719,21 @@ class EffectSubtitleWatchPlus(_PluginBase):
                     library_cell.append(
                         {"component": "p", "props": {"class": "mb-0 text-caption"}, "text": "—"}
                     )
-                action_buttons: List[dict] = [
+                action_buttons: List[dict] = []
+                if str(item.get("fp") or "") in downloading:
+                    action_buttons.append(
+                        {
+                            "component": "VChip",
+                            "props": {
+                                "color": "success",
+                                "variant": "tonal",
+                                "size": "x-small",
+                                "class": "mr-1",
+                            },
+                            "text": "下载中",
+                        }
+                    )
+                action_buttons.append(
                     {
                         "component": "VBtn",
                         "props": {
@@ -1717,7 +1752,7 @@ class EffectSubtitleWatchPlus(_PluginBase):
                             }
                         },
                     }
-                ]
+                )
                 if library:
                     action_buttons.append(
                         {
@@ -2218,6 +2253,8 @@ class EffectSubtitleWatchPlus(_PluginBase):
             data["names"] = {}
         if not isinstance(data.get("identities"), dict):
             data["identities"] = {}
+        if not isinstance(data.get("downloading"), dict):
+            data["downloading"] = {}
         data.setdefault("baseline_done", False)
         return data
 
