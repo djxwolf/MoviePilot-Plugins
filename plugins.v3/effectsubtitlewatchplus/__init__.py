@@ -1352,8 +1352,9 @@ class EffectSubtitleWatchPlus(_PluginBase):
                 "data": results,
             }
         # 第一击：武装令牌并返回将删除的清单。
-        # 只回传展示字段，避免把 dest_fileitem/src_fileitem 原始 JSON 塞进响应，
-        # 否则响应体积过大或字段不可序列化会导致前端报“服务器返回了无效响应”。
+        # 注意：宿主前端对 events.click.api 的响应做严格三字段信封校验，顶层键必须
+        # 恰好是 success/message/data，多一个键（如 armed）就会报“服务器返回了无效响应”。
+        # 这里也只回传展示字段，不把 dest_fileitem/src_fileitem 原始 JSON 塞进响应。
         self._delete_armed[fp] = now
         lines = [
             f"{index}. {record.get('title') or '未知'}（{record.get('year') or '未知'}）→ {record.get('dest')}"
@@ -1373,7 +1374,7 @@ class EffectSubtitleWatchPlus(_PluginBase):
             }
             for record in records
         ]
-        return {"success": True, "armed": True, "message": message, "data": summary}
+        return {"success": True, "message": message, "data": summary}
 
     def _delete_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
         """删除单个整理记录关联的媒体库文件、源文件、下载任务与记录本身。"""

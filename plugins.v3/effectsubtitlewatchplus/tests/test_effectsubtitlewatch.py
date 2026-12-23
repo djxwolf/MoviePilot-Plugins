@@ -1386,7 +1386,8 @@ def test_api_delete_two_click_flow(monkeypatch: pytest.MonkeyPatch) -> None:
     }
     first = plugin.api_delete(fp="abc|1")
     assert first["success"] is True
-    assert first.get("armed") is True
+    # 前端严格校验三字段信封：顶层必须恰好是 success/message/data，多一个键（如 armed）都会报“服务器返回了无效响应”
+    assert set(first.keys()) == {"success", "message", "data"}
     assert "将删除" in first["message"]
     # 首次点击只回传展示字段，不得把 fileitem 原始 JSON 塞进响应
     assert first["data"] and first["data"][0]["dest"] == "/lib/Movie (2020).mkv"
