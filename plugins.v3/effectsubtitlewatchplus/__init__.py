@@ -657,6 +657,32 @@ def _parse_title(title: str, extra_patterns: Optional[List[str]] = None) -> Dict
     return result
 
 
+def _same_version(hit: Dict[str, Any], lib: Dict[str, Any]) -> bool:
+    """判断命中资源与库内记录是否为同一版本。
+
+    分辨率与来源必须都识别到且一致；特效与编码在双方都识别到时也必须一致。
+    用于把“库里已有的同版本命中”从详情页表格里过滤掉，同时保留洗版机会。
+    """
+
+    def _norm(value: Any) -> str:
+        return str(value or "").strip().lower()
+
+    pix_hit = _norm(hit.get("pix"))
+    pix_lib = _norm(lib.get("pix"))
+    if not pix_hit or not pix_lib or pix_hit != pix_lib:
+        return False
+    src_hit = _norm(hit.get("source"))
+    src_lib = _norm(lib.get("source"))
+    if not src_hit or not src_lib or src_hit != src_lib:
+        return False
+    for field in ("effect", "video"):
+        value_hit = _norm(hit.get(field))
+        value_lib = _norm(lib.get(field))
+        if value_hit and value_lib and value_hit != value_lib:
+            return False
+    return True
+
+
 def _group_candidates(
     candidates: List[Dict[str, Any]], team_patterns: Optional[List[str]] = None
 ) -> Dict[str, Dict[str, Any]]:
@@ -1274,6 +1300,9 @@ class EffectSubtitleWatchPlus(_PluginBase):
             if key in seen:
                 continue
             seen.add(key)
+            src = str(getattr(row, "src", "") or "")
+            parse_text = (src or dest).rsplit("/", 1)[-1]
+            specs = _parse_title(parse_text)
             result.append(
                 {
                     "id": getattr(row, "id", None),
@@ -1282,12 +1311,13 @@ class EffectSubtitleWatchPlus(_PluginBase):
                     "dest": dest,
                     "dest_storage": str(getattr(row, "dest_storage", "") or "local"),
                     "dest_fileitem": getattr(row, "dest_fileitem", None),
-                    "src": str(getattr(row, "src", "") or ""),
+                    "src": src,
                     "src_storage": str(getattr(row, "src_storage", "") or "local"),
                     "src_fileitem": getattr(row, "src_fileitem", None),
                     "mode": str(getattr(row, "mode", "") or ""),
                     "download_hash": str(getattr(row, "download_hash", "") or ""),
                     "downloader": str(getattr(row, "downloader", "") or ""),
+                    "specs": specs,
                 }
             )
         return result
@@ -1702,6 +1732,10 @@ class EffectSubtitleWatchPlus(_PluginBase):
                 title_text = str(item.get("title") or "")
                 seed_text = str(item.get("seed_text") or "")
                 library = self._library_versions(item)
+                # 库里已有同一版本时，把该行从“最近命中”表里过滤掉，避免重复展示已下载内容
+                hit_specs = _parse_title(str(item.get("raw_title") or ""))
+                if any(_same_version(hit_specs, version.get("specs") or {}) for version in library):
+                    continue
                 library_cell: List[dict] = []
                 if library:
                     for version in library:
@@ -1711,7 +1745,7 @@ class EffectSubtitleWatchPlus(_PluginBase):
                         library_cell.append(
                             {
                                 "component": "p",
-                                "props": {"class": "mb-0 text-caption text-truncate", "style": "max-width: 320px;"},
+                                "props": {"class": "mb-0 text-caption", "style": "white-space: normal; overflow-wrap: anywhere;"},
                                 "text": f"{label} · {version.get('dest')}",
                             }
                         )
@@ -1789,7 +1823,7 @@ class EffectSubtitleWatchPlus(_PluginBase):
                             {
                                 "component": "td",
                                 "content": [
-                                    {"component": "p", "props": {"class": "mb-0 text-caption"}, "text": spec or "—"},
+                                    {"component": "p", "props": {"class": "mb-0 text-caption", "style": "white-space: normal; overflow-wrap: anywhere;"}, "text": spec or "—"},
                                 ],
                             },
                             {

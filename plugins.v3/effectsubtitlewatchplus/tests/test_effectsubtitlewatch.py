@@ -37,6 +37,7 @@ from effectsubtitlewatchplus import (  # noqa: E402
     _parse_title,
     _promo_text,
     _prune_seen,
+    _same_version,
     _season_episode_text,
     _seed_text,
     _short,
@@ -203,6 +204,30 @@ def test_parse_title_extracts_version_and_specs() -> None:
     china = _parse_title("奥本海默.2023.巨幕版.2160p.WEB-DL.H265.DV.DDP5.1-CMCT")
     assert china["version"] == "IMAX"
     assert china["effect"] == "DoVi"
+
+
+def test_same_version_matches_identical_specs() -> None:
+    """分辨率与来源一致、特效/编码不冲突时判为同一版本。"""
+    hit = _parse_title("Resident Evil 2026 GER BluRay 2160p DoVi HDR10 x265 10bit-CHD")
+    lib = _parse_title("Resident Evil 2026 GER BluRay 2160p DoVi HDR10 x265 10bit-CHD")
+    assert _same_version(hit, lib) is True
+
+
+def test_same_version_differs_on_resolution_or_source() -> None:
+    """分辨率或来源不同时判为不同版本（保留洗版机会）。"""
+    hit = _parse_title("Moana 2026 2160p WEB-DL x265")
+    lib_1080p = _parse_title("Moana 2026 1080p WEB-DL x265")
+    lib_bluray = _parse_title("Moana 2026 2160p BluRay x265")
+    assert _same_version(hit, lib_1080p) is False
+    assert _same_version(hit, lib_bluray) is False
+
+
+def test_same_version_requires_detected_resolution_and_source() -> None:
+    """任一侧识别不到分辨率或来源时不得判为同一版本，避免误隐藏。"""
+    hit = _parse_title("Moana 2026 2160p WEB-DL x265")
+    bare = _parse_title("Moana 2026")
+    assert _same_version(hit, bare) is False
+    assert _same_version(bare, bare) is False
 
 
 def test_notify_specs_include_version_source_and_codec() -> None:
@@ -1272,6 +1297,78 @@ def test_library_versions_filters_failed_and_empty_dest(monkeypatch: pytest.Monk
     plugin = EffectSubtitleWatchPlus()
     entry = {"category": "电影", "media_source": "themoviedb", "media_id": "27205"}
     assert [v["id"] for v in plugin._library_versions(entry)] == [1]
+
+
+def test_library_versions_includes_parsed_specs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """库内记录应带上从源/目标路径解析出的版本规格，供同版本过滤比对。"""
+    _install_fake_library_stack(
+        monkeypatch,
+        rows=[
+            _history_row(
+                1,
+                dest="/lib/Resident Evil 2026 GER BluRay 2160p DoVi HDR10 x265 10bit-CHD.mkv",
+                src="/dl/Resident Evil 2026 GER BluRay 2160p DoVi HDR10 x265 10bit-CHD.mkv",
+            )
+        ],
+    )
+    plugin = EffectSubtitleWatchPlus()
+    entry = {"category": "电影", "media_source": "themoviedb", "media_id": "1423191"}
+    versions = plugin._library_versions(entry)
+    assert versions[0]["specs"]["pix"] == "2160p"
+    assert versions[0]["specs"]["source"] == "BluRay"
+
+
+def test_get_page_filters_same_version_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """库里已有同一版本时，该行从“最近命中”表里被过滤掉。"""
+    _install_fake_library_stack(
+        monkeypatch,
+        rows=[
+            _history_row(
+                1,
+                dest="/lib/Resident Evil 2026 GER BluRay 2160p DoVi HDR10 x265 10bit-CHD.mkv",
+                src="/dl/Resident Evil 2026 GER BluRay 2160p DoVi HDR10 x265 10bit-CHD.mkv",
+            )
+        ],
+    )
+    plugin = EffectSubtitleWatchPlus()
+    plugin._state = {
+        "items": {},
+        "baseline_done": True,
+        "recent": [{
+            "fp": "abc|1",
+            "title": "生化危机：爆发夜（2026）",
+            "raw_title": "Resident Evil 2026 GER BluRay 2160p DoVi HDR10 x265 10bit-CHD",
+            "spec": "2160p ｜ 编码：x265 10bit",
+            "size": "18.7 GB",
+            "size_bytes": 0,
+            "seeders": 0,
+            "seed_text": "0/0",
+            "pubdate": "2026-12-22",
+            "sites": ["站点甲"],
+            "link": "",
+            "category": "电影",
+            "media_source": "themoviedb",
+            "media_id": "1423191",
+        }]
+    }
+
+    def _collect_text(node):
+        if isinstance(node, dict):
+            parts = []
+            if isinstance(node.get("text"), str):
+                parts.append(node["text"])
+            for value in node.values():
+                parts.extend(_collect_text(value))
+            return parts
+        if isinstance(node, list):
+            parts = []
+            for item in node:
+                parts.extend(_collect_text(item))
+            return parts
+        return []
+
+    text = "\n".join(_collect_text(plugin.get_page() or []))
+    assert "生化危机：爆发夜" not in text
 
 
 def test_api_delete_two_click_flow(monkeypatch: pytest.MonkeyPatch) -> None:
