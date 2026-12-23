@@ -2147,8 +2147,10 @@ class EffectSubtitleWatchPlus(_PluginBase):
         if not isinstance(identities, dict):
             identities = {}
             state["identities"] = identities
+        # 命中缓存的不再请求；但只有中文名、还没有媒体身份的旧条目需要回补身份
         pending = [
-            entry for entry in grouped.values() if entry.get("fp") and entry["fp"] not in names
+            entry for entry in grouped.values()
+            if entry.get("fp") and (entry["fp"] not in names or entry["fp"] not in identities)
         ]
         if not pending:
             return 0

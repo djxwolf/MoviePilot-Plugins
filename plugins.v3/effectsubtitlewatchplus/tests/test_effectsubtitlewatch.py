@@ -602,6 +602,23 @@ def test_fill_names_caches_and_limits(monkeypatch: pytest.MonkeyPatch) -> None:
     assert plugin._fill_names(state, grouped, limit=5) == 0
 
 
+def test_fill_names_backfills_identity_for_named_entries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """升级前只有中文名、缺媒体身份的旧条目会被回补身份，且回补后不再重复请求。"""
+    plugin = EffectSubtitleWatchPlus()
+
+    def fake(title: str) -> dict:
+        return {"display": "中文名", "media_source": "themoviedb", "media_id": "562", "year": 1988}
+
+    monkeypatch.setattr(plugin, "_recognize_media", fake)
+    grouped = _group_candidates([_item(14, "站点甲", "Die Hard 1988 2160p", 100, labels=[])])
+    entry = next(iter(grouped.values()))
+    # 模拟升级前的状态：有 names、无 identities
+    state: dict = {"items": {}, "names": {entry["fp"]: "虎胆龙威（1988）"}}
+    assert plugin._fill_names(state, grouped, limit=5) == 1
+    assert state["identities"][entry["fp"]]["media_id"] == "562"
+    assert plugin._fill_names(state, grouped, limit=5) == 0
+
+
 def test_fill_names_recognizes_priority_first(monkeypatch: pytest.MonkeyPatch) -> None:
     """上限不足时优先识别即将推送的那条。"""
     plugin = EffectSubtitleWatchPlus()
