@@ -1225,6 +1225,16 @@ class EffectSubtitleWatchPlus(_PluginBase):
                 return item
         return None
 
+    def _is_armed(self, fp: str) -> bool:
+        """判断该指纹是否处于删除确认锁定窗口内，过期则顺带清理。"""
+        armed_at = self._delete_armed.get(fp)
+        if armed_at is None:
+            return False
+        if time.time() - armed_at > DELETE_CONFIRM_SECONDS:
+            self._delete_armed.pop(fp, None)
+            return False
+        return True
+
     @staticmethod
     def _guess_media_type(entry: Dict[str, Any]) -> str:
         """按标题里的季集标记推断媒体类型，默认电影。"""
@@ -1356,13 +1366,11 @@ class EffectSubtitleWatchPlus(_PluginBase):
         # 恰好是 success/message/data，多一个键（如 armed）就会报“服务器返回了无效响应”。
         # 这里也只回传展示字段，不把 dest_fileitem/src_fileitem 原始 JSON 塞进响应。
         self._delete_armed[fp] = now
-        lines = [
-            f"{index}. {record.get('title') or '未知'}（{record.get('year') or '未知'}）→ {record.get('dest')}"
-            for index, record in enumerate(records, 1)
-        ]
+        # 宿主点击按钮后会自动刷新一次数据页，toast 一闪而过，所以确认信息不能依赖 toast：
+        # 1) 这里只给一句简短提示；2) 刷新后的表格里该行按钮会变成「确认删除？」持续可见。
         message = (
-            f"将删除以下 {len(records)} 个库内旧版本，"
-            f"{DELETE_CONFIRM_SECONDS} 秒内再次点击「删旧版」确认：\n" + "\n".join(lines)
+            f"已锁定删除 {len(records)} 个库内旧版本，"
+            f"{DELETE_CONFIRM_SECONDS} 秒内再次点击该行「确认删除？」执行。"
         )
         summary = [
             {
@@ -1789,8 +1797,29 @@ class EffectSubtitleWatchPlus(_PluginBase):
                     }
                 )
                 if library:
-                    action_buttons.append(
-                        {
+                    fp = str(item.get("fp") or "")
+                    if self._is_armed(fp):
+                        delete_btn = {
+                            "component": "VBtn",
+                            "props": {
+                                "color": "error",
+                                "variant": "tonal",
+                                "size": "x-small",
+                                "prependIcon": "mdi-alert",
+                                "class": "ml-1",
+                                "title": "已锁定，再次点击立即删除库内旧版",
+                            },
+                            "text": "确认删除？",
+                            "events": {
+                                "click": {
+                                    "api": "plugin/EffectSubtitleWatchPlus/delete",
+                                    "method": "get",
+                                    "params": {"fp": fp, "confirm": "confirm"},
+                                }
+                            },
+                        }
+                    else:
+                        delete_btn = {
                             "component": "VBtn",
                             "props": {
                                 "color": "error",
@@ -1798,18 +1827,18 @@ class EffectSubtitleWatchPlus(_PluginBase):
                                 "size": "x-small",
                                 "prependIcon": "mdi-delete",
                                 "class": "ml-1",
-                                "title": "删除库内旧版（首次点击列出清单，30 秒内再次点击确认删除）",
+                                "title": "删除库内旧版（首次点击锁定，30 秒内再次点击确认删除）",
                             },
                             "text": "删旧版",
                             "events": {
                                 "click": {
                                     "api": "plugin/EffectSubtitleWatchPlus/delete",
                                     "method": "get",
-                                    "params": {"fp": str(item.get("fp") or ""), "confirm": "confirm"},
+                                    "params": {"fp": fp, "confirm": "confirm"},
                                 }
                             },
                         }
-                    )
+                    action_buttons.append(delete_btn)
                 rows.append(
                     {
                         "component": "tr",

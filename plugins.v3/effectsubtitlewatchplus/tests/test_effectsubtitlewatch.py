@@ -1388,7 +1388,8 @@ def test_api_delete_two_click_flow(monkeypatch: pytest.MonkeyPatch) -> None:
     assert first["success"] is True
     # 前端严格校验三字段信封：顶层必须恰好是 success/message/data，多一个键（如 armed）都会报“服务器返回了无效响应”
     assert set(first.keys()) == {"success", "message", "data"}
-    assert "将删除" in first["message"]
+    assert "已锁定删除" in first["message"]
+    assert "确认删除" in first["message"]
     # 首次点击只回传展示字段，不得把 fileitem 原始 JSON 塞进响应
     assert first["data"] and first["data"][0]["dest"] == "/lib/Movie (2020).mkv"
     assert "dest_fileitem" not in first["data"][0]
@@ -1419,3 +1420,68 @@ def test_api_delete_no_records(monkeypatch: pytest.MonkeyPatch) -> None:
     result = plugin.api_delete(fp="abc|1")
     assert result["success"] is False
     assert "旧版本" in result["message"]
+
+
+def test_get_page_shows_confirm_button_when_armed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """首击「删旧版」后宿主自动刷新页面，该行按钮应变成「确认删除？」持续可见。"""
+    _install_fake_library_stack(monkeypatch, rows=[_history_row(1)])
+    plugin = EffectSubtitleWatchPlus()
+    plugin._state = {
+        "items": {},
+        "baseline_done": True,
+        "recent": [{
+            "fp": "abc|1",
+            "title": "Movie（2020）",
+            "raw_title": "Movie 2020 BluRay 1080p x264",
+            "spec": "1080p",
+            "size": "2.0 GB",
+            "size_bytes": 0,
+            "seeders": 0,
+            "seed_text": "0/0",
+            "pubdate": "2026-12-22",
+            "sites": ["站点甲"],
+            "link": "",
+            "category": "电影",
+            "media_source": "themoviedb",
+            "media_id": "27205",
+        }]
+    }
+
+    def _collect_text(node):
+        if isinstance(node, dict):
+            parts = []
+            if isinstance(node.get("text"), str):
+                parts.append(node["text"])
+            for value in node.values():
+                parts.extend(_collect_text(value))
+            return parts
+        if isinstance(node, list):
+            parts = []
+            for item in node:
+                parts.extend(_collect_text(item))
+            return parts
+        return []
+
+    # 未锁定时显示「删旧版」
+    text = "\n".join(_collect_text(plugin.get_page() or []))
+    assert "删旧版" in text
+    assert "确认删除？" not in text
+
+    # 首击锁定后，刷新页面应显示「确认删除？」
+    plugin.api_delete(fp="abc|1")
+    text = "\n".join(_collect_text(plugin.get_page() or []))
+    assert "确认删除？" in text
+    assert "删旧版" not in text
+
+
+def test_is_armed_expires(monkeypatch: pytest.MonkeyPatch) -> None:
+    """锁定超过窗口期后应视为未锁定，并清理过期令牌。"""
+    import time
+
+    plugin = EffectSubtitleWatchPlus()
+    plugin._delete_armed["abc|1"] = time.time() - 999
+    assert plugin._is_armed("abc|1") is False
+    assert "abc|1" not in plugin._delete_armed
+
+    plugin._delete_armed["abc|1"] = time.time()
+    assert plugin._is_armed("abc|1") is True
