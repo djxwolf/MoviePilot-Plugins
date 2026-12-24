@@ -1351,7 +1351,8 @@ class EffectSubtitleWatchPlus(_PluginBase):
                 continue
             seen.add(key)
             src = str(getattr(row, "src", "") or "")
-            parse_text = (src or dest).rsplit("/", 1)[-1]
+            # 源/目标路径可能是目录（末尾带 /），此时取目录名解析，避免取到空串
+            parse_text = (src or dest).rstrip("/").rsplit("/", 1)[-1]
             specs = _parse_title(parse_text)
             size = _fileitem_size(getattr(row, "dest_fileitem", None)) or _fileitem_size(
                 getattr(row, "src_fileitem", None)

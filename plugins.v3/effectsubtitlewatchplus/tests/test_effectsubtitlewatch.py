@@ -1663,3 +1663,59 @@ def test_get_page_hides_downloading_marker_when_finished(monkeypatch: pytest.Mon
     plugin._state = _movie_recent_state({"abc|1": {"hash": "hash123", "at": "2026-12-24T00:00:00"}})
     assert "下载中" not in _page_text(plugin.get_page())
     assert "abc|1" not in plugin._state["downloading"]
+
+
+def test_library_versions_parses_specs_from_dir_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """源路径是目录（末尾带 /）时，也要能解析出目录名里的版本规格。"""
+    _install_fake_library_stack(
+        monkeypatch,
+        rows=[
+            _history_row(
+                1,
+                dest="/lib/铁血战士 (1987)/",
+                src="/dl/Predator.1987.V2.2160p.UHD.BluRay.HEVC.DTS-HD.MA.5.1@guoren/",
+            )
+        ],
+    )
+    plugin = EffectSubtitleWatchPlus()
+    entry = {"category": "电影", "media_source": "themoviedb", "media_id": "106"}
+    versions = plugin._library_versions(entry)
+    assert versions[0]["specs"]["pix"] == "2160p"
+    assert versions[0]["specs"]["source"] == "UHD BluRay"
+
+
+def test_get_page_filters_same_version_dir_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """库内整理记录的源路径是目录（末尾带 /）时，同版本命中仍应被过滤掉。"""
+    _install_fake_library_stack(
+        monkeypatch,
+        rows=[
+            _history_row(
+                1,
+                dest="/lib/铁血战士 (1987)/",
+                src="/dl/Predator.1987.V2.2160p.UHD.BluRay.HEVC.DTS-HD.MA.5.1@guoren/",
+            )
+        ],
+    )
+    plugin = EffectSubtitleWatchPlus()
+    plugin._state = {
+        "items": {},
+        "baseline_done": True,
+        "recent": [{
+            "fp": "predator 1987 v2 2160p uhd bluray hevc dts hd ma 5 1 guoren|63941325619",
+            "title": "铁血战士（1987）",
+            "raw_title": "Predator 1987 V2 2160p UHD BluRay HEVC DTS-HD MA 5.1@guoren",
+            "spec": "2160p",
+            "size": "60.0 GB",
+            "size_bytes": 0,
+            "seeders": 0,
+            "seed_text": "0/0",
+            "pubdate": "2026-12-22",
+            "sites": ["站点甲"],
+            "link": "",
+            "category": "电影",
+            "media_source": "themoviedb",
+            "media_id": "106",
+        }]
+    }
+    text = _page_text(plugin.get_page())
+    assert "铁血战士" not in text
