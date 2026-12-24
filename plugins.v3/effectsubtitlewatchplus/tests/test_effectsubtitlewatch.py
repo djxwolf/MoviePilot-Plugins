@@ -1236,6 +1236,8 @@ def _install_fake_library_stack(
         def remove_downloading(self, hash_str: str, name=None) -> bool:
             captured.setdefault("removed", []).append((hash_str, name))
             return True
+        def downloading(self):
+            return captured.get("active_tasks", [])
 
     def _FileItem(**kwargs):
         return SimpleNamespace(**kwargs)
@@ -1574,3 +1576,90 @@ def test_get_page_shows_version_size(monkeypatch: pytest.MonkeyPatch) -> None:
     text = "\n".join(_collect_text(plugin.get_page() or []))
     assert "3.0 GB" in text
     assert "/lib/Movie (2020).mkv" in text
+
+
+def _page_text(page) -> str:
+    """递归收集 JSON 页面节点里的所有文本，便于断言。"""
+    def _walk(node):
+        if isinstance(node, dict):
+            parts = []
+            if isinstance(node.get("text"), str):
+                parts.append(node["text"])
+            for value in node.values():
+                parts.extend(_walk(value))
+            return parts
+        if isinstance(node, list):
+            parts = []
+            for item in node:
+                parts.extend(_walk(item))
+            return parts
+        return []
+
+    return "\n".join(_walk(page or []))
+
+
+def _movie_recent_state(downloading=None) -> dict:
+    state = {
+        "items": {},
+        "baseline_done": True,
+        "recent": [{
+            "fp": "abc|1",
+            "title": "Movie（2020）",
+            "raw_title": "Movie 2020 BluRay 1080p x264",
+            "spec": "1080p",
+            "size": "2.0 GB",
+            "size_bytes": 0,
+            "seeders": 0,
+            "seed_text": "0/0",
+            "pubdate": "2026-12-22",
+            "sites": ["站点甲"],
+            "link": "",
+            "category": "电影",
+            "media_source": "themoviedb",
+            "media_id": "27205",
+        }]
+    }
+    if downloading:
+        state["downloading"] = downloading
+    return state
+
+
+def test_active_download_hashes_parses_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """从下载器任务列表里提取活跃 hash，兼容对象与字典。"""
+    captured = _install_fake_library_stack(monkeypatch, rows=[])
+    captured["active_tasks"] = [SimpleNamespace(hash="hashA"), {"hash": "hashB"}]
+    plugin = EffectSubtitleWatchPlus()
+    assert plugin._active_download_hashes() == {"hashA", "hashB"}
+
+
+def test_active_download_hashes_returns_none_on_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """查询下载器失败时返回 None（未知），不抛异常。"""
+    _install_fake_library_stack(monkeypatch, rows=[])
+    dl = sys.modules["app.chain.download"]
+
+    class _Broken:
+        def downloading(self):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(dl, "DownloadChain", _Broken)
+    plugin = EffectSubtitleWatchPlus()
+    assert plugin._active_download_hashes() is None
+
+
+def test_get_page_shows_downloading_marker_when_active(monkeypatch: pytest.MonkeyPatch) -> None:
+    """下载任务仍在下载器活跃列表时显示「下载中」。"""
+    captured = _install_fake_library_stack(monkeypatch, rows=[])
+    captured["active_tasks"] = [SimpleNamespace(hash="hash123")]
+    plugin = EffectSubtitleWatchPlus()
+    plugin._state = _movie_recent_state({"abc|1": {"hash": "hash123", "at": "2026-12-24T00:00:00"}})
+    assert "下载中" in _page_text(plugin.get_page())
+
+
+def test_get_page_hides_downloading_marker_when_finished(monkeypatch: pytest.MonkeyPatch) -> None:
+    """下载任务已不在下载器活跃列表时，不再显示「下载中」，并清理状态。"""
+    captured = _install_fake_library_stack(monkeypatch, rows=[])
+    captured["active_tasks"] = []
+    plugin = EffectSubtitleWatchPlus()
+    plugin._state = _movie_recent_state({"abc|1": {"hash": "hash123", "at": "2026-12-24T00:00:00"}})
+    assert "下载中" not in _page_text(plugin.get_page())
+    assert "abc|1" not in plugin._state["downloading"]

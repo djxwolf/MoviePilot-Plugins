@@ -1258,6 +1258,23 @@ class EffectSubtitleWatchPlus(_PluginBase):
             return False
         return True
 
+    def _active_download_hashes(self) -> Optional[set]:
+        """返回下载器中仍在进行的任务 hash 集合；查询失败返回 None 表示未知。"""
+        try:
+            from app.chain.download import DownloadChain
+
+            tasks = DownloadChain().downloading() or []
+        except Exception:  # noqa: BLE001 - 宿主接口差异，视为未知
+            return None
+        hashes: set = set()
+        for task in tasks:
+            hash_val = getattr(task, "hash", None)
+            if hash_val is None and isinstance(task, dict):
+                hash_val = task.get("hash")
+            if hash_val:
+                hashes.add(str(hash_val).strip())
+        return hashes
+
     @staticmethod
     def _guess_media_type(entry: Dict[str, Any]) -> str:
         """按标题里的季集标记推断媒体类型，默认电影。"""
@@ -1757,7 +1774,9 @@ class EffectSubtitleWatchPlus(_PluginBase):
             )
         recent = state.get("recent") or []
         if recent:
-            downloading = state.get("downloading") or {}
+            downloading = state.setdefault("downloading", {})
+            active_hashes = self._active_download_hashes()
+            stale_fps: List[str] = []
             rows = []
             armed_banners: List[dict] = []
             for item in recent[:10]:
@@ -1797,19 +1816,25 @@ class EffectSubtitleWatchPlus(_PluginBase):
                         {"component": "p", "props": {"class": "mb-0 text-caption"}, "text": "—"}
                     )
                 action_buttons: List[dict] = []
-                if str(item.get("fp") or "") in downloading:
-                    action_buttons.append(
-                        {
-                            "component": "VChip",
-                            "props": {
-                                "color": "success",
-                                "variant": "tonal",
-                                "size": "x-small",
-                                "class": "mr-1",
-                            },
-                            "text": "下载中",
-                        }
-                    )
+                fp = str(item.get("fp") or "")
+                if fp in downloading:
+                    hash_val = str((downloading.get(fp) or {}).get("hash") or "").strip()
+                    # 下载器活跃任务里还有这个 hash 才算“下载中”；查不到活跃列表时保守显示
+                    if active_hashes is None or hash_val in active_hashes:
+                        action_buttons.append(
+                            {
+                                "component": "VChip",
+                                "props": {
+                                    "color": "success",
+                                    "variant": "tonal",
+                                    "size": "x-small",
+                                    "class": "mr-1",
+                                },
+                                "text": "下载中",
+                            }
+                        )
+                    else:
+                        stale_fps.append(fp)
                 action_buttons.append(
                     {
                         "component": "VBtn",
@@ -1825,13 +1850,12 @@ class EffectSubtitleWatchPlus(_PluginBase):
                             "click": {
                                 "api": "plugin/EffectSubtitleWatchPlus/download",
                                 "method": "get",
-                                "params": {"fp": str(item.get("fp") or "")},
+                                "params": {"fp": fp},
                             }
                         },
                     }
                 )
                 if library:
-                    fp = str(item.get("fp") or "")
                     if self._is_armed(fp):
                         # 页面自动刷新后，用持久可见的 VAlert 列出将删除的清单，
                         # 不再依赖一闪而过的 toast。
@@ -1948,6 +1972,10 @@ class EffectSubtitleWatchPlus(_PluginBase):
                         ],
                     }
                 )
+            if stale_fps:
+                for fp in stale_fps:
+                    downloading.pop(fp, None)
+                self._save_state(state)
             pages.extend(armed_banners)
             pages.append(
                 {
