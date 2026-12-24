@@ -1780,7 +1780,7 @@ class EffectSubtitleWatchPlus(_PluginBase):
             stale_fps: List[str] = []
             rows = []
             armed_banners: List[dict] = []
-            for item in recent[:10]:
+            for item in recent[:RECENT_LIMIT]:
                 spec = str(item.get("spec") or "")
                 if not spec and item.get("quality"):
                     spec = f"画质：{item.get('quality')}"

@@ -1719,3 +1719,32 @@ def test_get_page_filters_same_version_dir_rows(monkeypatch: pytest.MonkeyPatch)
     }
     text = _page_text(plugin.get_page())
     assert "铁血战士" not in text
+
+
+def test_get_page_shows_recent_limit_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """详情页「最近命中」表应展示缓存上限（RECENT_LIMIT）条，而不是硬编码 10 条。"""
+    _install_fake_library_stack(monkeypatch, rows=[])
+    plugin = EffectSubtitleWatchPlus()
+    recent = [
+        {
+            "fp": f"fp{i}|{i}",
+            "title": f"影片{i}号（2020）",
+            "raw_title": f"Movie {i} 2020 BluRay 1080p x264",
+            "spec": "1080p",
+            "size": "2.0 GB",
+            "size_bytes": 0,
+            "seeders": 0,
+            "seed_text": "0/0",
+            "pubdate": f"2026-12-{i:02d}",
+            "sites": ["站点甲"],
+            "link": "",
+            "category": "电影",
+            "media_source": "themoviedb",
+            "media_id": str(1000 + i),
+        }
+        for i in range(1, 21)
+    ]
+    plugin._state = {"items": {}, "baseline_done": True, "recent": recent}
+    text = _page_text(plugin.get_page())
+    assert "影片1号" in text
+    assert "影片20号" in text  # 第 20 条也应展示，不再被截断到 10 条
