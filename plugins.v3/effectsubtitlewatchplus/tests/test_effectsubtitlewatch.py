@@ -1467,11 +1467,13 @@ def test_get_page_shows_confirm_button_when_armed(monkeypatch: pytest.MonkeyPatc
     assert "删旧版" in text
     assert "确认删除？" not in text
 
-    # 首击锁定后，刷新页面应显示「确认删除？」
+    # 首击锁定后，刷新页面应显示「确认删除？」按钮和将删除的清单
     plugin.api_delete(fp="abc|1")
     text = "\n".join(_collect_text(plugin.get_page() or []))
     assert "确认删除？" in text
     assert "删旧版" not in text
+    assert "将删除以下" in text
+    assert "/lib/Movie (2020).mkv" in text
 
 
 def test_is_armed_expires(monkeypatch: pytest.MonkeyPatch) -> None:

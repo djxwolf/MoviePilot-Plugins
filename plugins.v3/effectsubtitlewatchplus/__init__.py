@@ -1732,6 +1732,7 @@ class EffectSubtitleWatchPlus(_PluginBase):
         if recent:
             downloading = state.get("downloading") or {}
             rows = []
+            armed_banners: List[dict] = []
             for item in recent[:10]:
                 spec = str(item.get("spec") or "")
                 if not spec and item.get("quality"):
@@ -1799,6 +1800,27 @@ class EffectSubtitleWatchPlus(_PluginBase):
                 if library:
                     fp = str(item.get("fp") or "")
                     if self._is_armed(fp):
+                        # 页面自动刷新后，用持久可见的 VAlert 列出将删除的清单，
+                        # 不再依赖一闪而过的 toast。
+                        banner_lines = [
+                            f"{index}. {version.get('title') or '未知'}（{version.get('year') or '未知'}）→ {version.get('dest')}"
+                            for index, version in enumerate(library, 1)
+                        ]
+                        armed_banners.append(
+                            {
+                                "component": "VAlert",
+                                "props": {
+                                    "type": "error",
+                                    "variant": "tonal",
+                                    "density": "compact",
+                                },
+                                "text": (
+                                    f"将删除以下 {len(library)} 个库内旧版本，"
+                                    f"{DELETE_CONFIRM_SECONDS} 秒内点击该行「确认删除？」执行：\n"
+                                    + "\n".join(banner_lines)
+                                ),
+                            }
+                        )
                         delete_btn = {
                             "component": "VBtn",
                             "props": {
@@ -1886,6 +1908,7 @@ class EffectSubtitleWatchPlus(_PluginBase):
                         ],
                     }
                 )
+            pages.extend(armed_banners)
             pages.append(
                 {
                     "component": "VTable",
