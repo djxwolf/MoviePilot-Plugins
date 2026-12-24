@@ -24,6 +24,7 @@ from effectsubtitlewatchplus import (  # noqa: E402
     _build_recent,
     _classify,
     _compose_display,
+    _fileitem_size,
     _fingerprint,
     _format_size,
     _group_candidates,
@@ -1487,3 +1488,89 @@ def test_is_armed_expires(monkeypatch: pytest.MonkeyPatch) -> None:
 
     plugin._delete_armed["abc|1"] = time.time()
     assert plugin._is_armed("abc|1") is True
+
+
+def test_fileitem_size_parses_dict_and_json_string() -> None:
+    """从 fileitem 提取大小，兼容 dict 与 JSON 字符串，缺省/非法返回 None。"""
+    assert _fileitem_size({"size": 1439648353}) == 1439648353
+    assert _fileitem_size('{"size": 1508878730}') == 1508878730
+    assert _fileitem_size({"size": 0}) is None
+    assert _fileitem_size({}) is None
+    assert _fileitem_size(None) is None
+    assert _fileitem_size("not-json") is None
+
+
+def test_library_versions_includes_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    """库内旧版本记录应带文件大小（优先 dest_fileitem，其次 src_fileitem）。"""
+    _install_fake_library_stack(
+        monkeypatch,
+        rows=[
+            _history_row(
+                1,
+                dest_fileitem={"path": "/lib/Movie (2020).mkv", "storage": "local", "type": "file", "size": 2147483648},
+            )
+        ],
+    )
+    plugin = EffectSubtitleWatchPlus()
+    entry = {"category": "电影", "media_source": "themoviedb", "media_id": "27205"}
+    versions = plugin._library_versions(entry)
+    assert versions[0]["size"] == 2147483648
+
+
+def test_get_page_shows_version_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    """「库内旧版」列与锁定后的确认清单都应带文件大小。"""
+    _install_fake_library_stack(
+        monkeypatch,
+        rows=[
+            _history_row(
+                1,
+                dest_fileitem={"path": "/lib/Movie (2020).mkv", "storage": "local", "type": "file", "size": 3221225472},
+            )
+        ],
+    )
+    plugin = EffectSubtitleWatchPlus()
+    plugin._state = {
+        "items": {},
+        "baseline_done": True,
+        "recent": [{
+            "fp": "abc|1",
+            "title": "Movie（2020）",
+            "raw_title": "Movie 2020 BluRay 1080p x264",
+            "spec": "1080p",
+            "size": "2.0 GB",
+            "size_bytes": 0,
+            "seeders": 0,
+            "seed_text": "0/0",
+            "pubdate": "2026-12-22",
+            "sites": ["站点甲"],
+            "link": "",
+            "category": "电影",
+            "media_source": "themoviedb",
+            "media_id": "27205",
+        }]
+    }
+
+    def _collect_text(node):
+        if isinstance(node, dict):
+            parts = []
+            if isinstance(node.get("text"), str):
+                parts.append(node["text"])
+            for value in node.values():
+                parts.extend(_collect_text(value))
+            return parts
+        if isinstance(node, list):
+            parts = []
+            for item in node:
+                parts.extend(_collect_text(item))
+            return parts
+        return []
+
+    # 未锁定时「库内旧版」列显示大小
+    text = "\n".join(_collect_text(plugin.get_page() or []))
+    assert "3.0 GB" in text
+
+    # 锁定后的确认清单也显示大小
+    plugin.api_delete(fp="abc|1")
+    text = "\n".join(_collect_text(plugin.get_page() or []))
+    assert "3.0 GB" in text
+    assert "/lib/Movie (2020).mkv" in text

@@ -24,6 +24,7 @@ iOS App 兼容
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -233,6 +234,28 @@ def _format_size(size: Any) -> str:
     if value >= 1024 ** 2:
         return f"{value / 1024 ** 2:.0f} MB"
     return f"{value / 1024:.0f} KB"
+
+
+def _fileitem_size(raw: Any) -> Optional[int]:
+    """从整理记录的 dest_fileitem/src_fileitem 提取文件大小（字节）。
+
+    兼容 dict 与 JSON 字符串两种形态（不同宿主版本对 JSON 列的反序列化方式可能不同）。
+    """
+    if not raw:
+        return None
+    data = raw
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        value = int(float(data.get("size") or 0))
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
 
 
 def _to_count(value: Any) -> int:
@@ -1313,6 +1336,9 @@ class EffectSubtitleWatchPlus(_PluginBase):
             src = str(getattr(row, "src", "") or "")
             parse_text = (src or dest).rsplit("/", 1)[-1]
             specs = _parse_title(parse_text)
+            size = _fileitem_size(getattr(row, "dest_fileitem", None)) or _fileitem_size(
+                getattr(row, "src_fileitem", None)
+            )
             result.append(
                 {
                     "id": getattr(row, "id", None),
@@ -1328,6 +1354,7 @@ class EffectSubtitleWatchPlus(_PluginBase):
                     "download_hash": str(getattr(row, "download_hash", "") or ""),
                     "downloader": str(getattr(row, "downloader", "") or ""),
                     "specs": specs,
+                    "size": size,
                 }
             )
         return result
@@ -1752,11 +1779,17 @@ class EffectSubtitleWatchPlus(_PluginBase):
                         label = str(version.get("title") or "未知")
                         year = version.get("year")
                         label = f"{label}（{year}）" if year else label
+                        size = version.get("size")
+                        dest_line = (
+                            f"{label} · {_format_size(size)} · {version.get('dest')}"
+                            if size
+                            else f"{label} · {version.get('dest')}"
+                        )
                         library_cell.append(
                             {
                                 "component": "p",
                                 "props": {"class": "mb-0 text-caption", "style": "white-space: normal; overflow-wrap: anywhere;"},
-                                "text": f"{label} · {version.get('dest')}",
+                                "text": dest_line,
                             }
                         )
                 else:
@@ -1802,10 +1835,17 @@ class EffectSubtitleWatchPlus(_PluginBase):
                     if self._is_armed(fp):
                         # 页面自动刷新后，用持久可见的 VAlert 列出将删除的清单，
                         # 不再依赖一闪而过的 toast。
-                        banner_lines = [
-                            f"{index}. {version.get('title') or '未知'}（{version.get('year') or '未知'}）→ {version.get('dest')}"
-                            for index, version in enumerate(library, 1)
-                        ]
+                        banner_lines = []
+                        for index, version in enumerate(library, 1):
+                            size = version.get("size")
+                            if size:
+                                banner_lines.append(
+                                    f"{index}. {version.get('title') or '未知'}（{version.get('year') or '未知'}）· {_format_size(size)} → {version.get('dest')}"
+                                )
+                            else:
+                                banner_lines.append(
+                                    f"{index}. {version.get('title') or '未知'}（{version.get('year') or '未知'}）→ {version.get('dest')}"
+                                )
                         armed_banners.append(
                             {
                                 "component": "VAlert",
