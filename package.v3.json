@@ -25,5 +25,20 @@
       "v1.0.0": "基于 zkmydgth 的「特效字幕监控」增强：① 通知每条资源附带站点详情链接（NotificationContent.links）；② 详情页「最近命中」改为表格展示（VTable）；③ 每行「下载」按钮走 MoviePilot 下载链（DownloadChain.download_single）一键提交下载，需主动点击、不自动下载；④ 保留原插件全部配置项与去重/识别/通知逻辑。"
     },
     "v3": true
+  },
+  "LZT_AutoSubv3": {
+    "name": "AI字幕生成(联动版·LZT)",
+    "description": "基于 ifsherlock AutoSubv3 的 fork：双语字幕文件名由 chi&eng 改为 chi，便于 Infuse 等播放器识别语言（字幕内容仍为双语）。其余功能与上游一致。",
+    "labels": "字幕,AI,翻译",
+    "version": "1.0.0",
+    "release": true,
+    "icon": "autosubtitles.jpeg",
+    "author": "djxwolf",
+    "system_version": ">=3.0.0",
+    "level": 2,
+    "history": {
+      "v1.0.0": "基于 ifsherlock AutoSubv3 v4.0.5 的 fork：双语字幕文件名从 chi&eng 改为 chi，便于 Infuse 等播放器识别语言（字幕内容仍为双语）。"
+    },
+    "v3": true
   }
 }
