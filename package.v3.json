@@ -28,15 +28,16 @@
   },
   "LZT_AutoSubv3": {
     "name": "AI字幕生成(联动版·LZT)",
-    "description": "基于 ifsherlock AutoSubv3 的 fork：双语字幕文件名由 chi&eng 改为 chi，便于 Infuse 等播放器识别语言（字幕内容仍为双语）。其余功能与上游一致。",
+    "description": "基于 ifsherlock AutoSubv3 的 fork：字幕文件名采用「中英双语AI.zh-CN」等人类可读标签 + 末尾语言码，便于 Infuse 等播放器识别语言；双语字幕按中英文宽度自动换行。其余功能与上游一致。",
     "labels": "字幕,AI,翻译",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "release": true,
     "icon": "autosubtitles.jpeg",
     "author": "djxwolf",
     "system_version": ">=3.0.0",
     "level": 2,
     "history": {
+      "v1.1.0": "同步上游 AutoSubv3 v4.0.7：双语字幕按中英文宽度自动换行、断行保留英文单词；字幕文件名改为「中英双语AI.zh-CN」等人类可读标签 + 末尾语言码（Infuse 等播放器可识别）；翻译模型避免额外标点；AI 字幕入库目录限制。",
       "v1.0.0": "基于 ifsherlock AutoSubv3 v4.0.5 的 fork：双语字幕文件名从 chi&eng 改为 chi，便于 Infuse 等播放器识别语言（字幕内容仍为双语）。"
     },
     "v3": true
