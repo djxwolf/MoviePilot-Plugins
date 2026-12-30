@@ -1788,6 +1788,7 @@ class EffectSubtitleWatchPlus(_PluginBase):
                     spec = " · ".join(part for part in (spec, f"原名：{item.get('raw')}") if part)
                 title_text = str(item.get("title") or "")
                 seed_text = str(item.get("seed_text") or "")
+                site_link = str(item.get("link") or "").strip()
                 library = self._library_versions(item)
                 # 库里已有同一版本时，把该行从“最近命中”表里过滤掉，避免重复展示已下载内容
                 hit_specs = _parse_title(str(item.get("raw_title") or ""))
@@ -1926,6 +1927,28 @@ class EffectSubtitleWatchPlus(_PluginBase):
                             },
                         }
                     action_buttons.append(delete_btn)
+                site_link_cell: List[dict] = []
+                if site_link:
+                    site_link_cell.append(
+                        {
+                            "component": "VBtn",
+                            "props": {
+                                "color": "primary",
+                                "variant": "text",
+                                "size": "x-small",
+                                "prependIcon": "mdi-open-in-new",
+                                "href": site_link,
+                                "target": "_blank",
+                                "rel": "noopener",
+                                "title": "打开该资源的站点详情页",
+                            },
+                            "text": "直达",
+                        }
+                    )
+                else:
+                    site_link_cell.append(
+                        {"component": "p", "props": {"class": "mb-0 text-caption"}, "text": "—"}
+                    )
                 rows.append(
                     {
                         "component": "tr",
@@ -1963,6 +1986,11 @@ class EffectSubtitleWatchPlus(_PluginBase):
                             },
                             {
                                 "component": "td",
+                                "props": {"class": "text-right", "style": "white-space: nowrap;"},
+                                "content": site_link_cell,
+                            },
+                            {
+                                "component": "td",
                                 "content": library_cell,
                             },
                             {
@@ -1994,6 +2022,7 @@ class EffectSubtitleWatchPlus(_PluginBase):
                                         {"component": "th", "props": {"class": "text-left"}, "text": "大小"},
                                         {"component": "th", "props": {"class": "text-left"}, "text": "做种"},
                                         {"component": "th", "props": {"class": "text-left"}, "text": "站点"},
+                                        {"component": "th", "props": {"class": "text-right"}, "text": "直达"},
                                         {"component": "th", "props": {"class": "text-left"}, "text": "库内旧版"},
                                         {"component": "th", "props": {"class": "text-right"}, "text": "操作"},
                                     ],
